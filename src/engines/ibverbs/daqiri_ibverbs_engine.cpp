@@ -1027,8 +1027,12 @@ Status IbverbsEngine::create_striding_rq(IbvRxQueue& q) {
   // Size the stride to the smallest power of two that holds the MR's buffer
   // size, starting from the device minimum (so small packets don't waste a
   // large stride). DEFAULT_STRIDE_LOG is only a floor when buf_size is tiny.
+  // DMA padding occupies space too. Larger frames still use the existing
+  // multi-stride path when the device's maximum stride size is reached.
+  const uint64_t required_bytes = static_cast<uint64_t>(mr.buf_size_) + 2 * q.two_byte_shift;
   uint32_t stride_log = caps.min_single_stride_log_num_of_bytes;
-  while ((1u << stride_log) < mr.buf_size_) {
+  while (stride_log < caps.max_single_stride_log_num_of_bytes &&
+         (uint64_t{1} << stride_log) < required_bytes) {
     ++stride_log;
   }
   stride_log = std::min(stride_log, caps.max_single_stride_log_num_of_bytes);
@@ -3629,6 +3633,11 @@ Status IbverbsEngine::init_direct_reorder(IbvRxQueue& q, const InterfaceConfig& 
   if (selected == nullptr) {
     return Status::SUCCESS;
   }
+  if (q.two_byte_shift) {
+    DAQIRI_LOG_CRITICAL("RX queue {}: rx_two_byte_shift is unsupported with hardware reorder",
+                       q.queue_id);
+    return Status::NOT_SUPPORTED;
+  }
   const FlowId gate_flow_id = selected->flow_ids_.front();
   auto gate_flow =
       std::find_if(intf.rx_.flows_.begin(), intf.rx_.flows_.end(),
@@ -3836,6 +3845,17 @@ Status IbverbsEngine::setup_rx_queue(IbvRxQueue& q, const InterfaceConfig& intf,
   if (const char* s = getenv("DAQIRI_IBV_STRIDING")) {
     q.striding = (s[0] != '0');
   }
+  const auto& offloads = qcfg.common_.offloads_;
+  q.two_byte_shift = std::find(offloads.begin(), offloads.end(), "rx_two_byte_shift") !=
+                     offloads.end();
+  if (q.two_byte_shift && (!q.striding || q.num_segs != 1)) {
+    DAQIRI_LOG_CRITICAL("RX queue {}: rx_two_byte_shift requires single-region striding RX",
+                       q.queue_id);
+    return Status::NOT_SUPPORTED;
+  }
+  // mlx5 inserts the padding during DMA. poll_rx_queue already adds the
+  // prefix to the published Ethernet pointer and removes it from the CQE length.
+  // Queues without the offload retain their original layout.
 
   // Per-queue flow id: if a configured flow steers to this queue, report its id
   // for packets received here (see get_packet_flow_id).
@@ -4236,7 +4256,7 @@ Status IbverbsEngine::rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst) {
     // reports the full packet length and consumes exactly one WQE buffer.
     const uint32_t strd =
         q->striding ? ((byte_cnt & MPRQ_STRIDE_NUM_MASK) >> MPRQ_STRIDE_NUM_SHIFT) : 1u;
-    const uint32_t len = q->striding ? (byte_cnt & MPRQ_LEN_MASK) : (byte_cnt & 0x00ffffffu);
+    uint32_t len = q->striding ? (byte_cnt & MPRQ_LEN_MASK) : (byte_cnt & 0x00ffffffu);
 
     // Region (WQE) + intra-WQE stride offset. For a striding RQ the CQE's
     // wqe_counter is the STRIDE index within the WQE, not the WQE index, so the
@@ -4264,6 +4284,16 @@ Status IbverbsEngine::rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst) {
       release_strides(*q, region, strd, false);
       continue;
     }
+    // With two_byte_shift_en, the CQE byte count includes the DMA prefix.
+    // Packet consumers see only the Ethernet frame, not those padding bytes.
+    const uint32_t dma_prefix = 2 * q->two_byte_shift;
+    if (len < dma_prefix) {
+      DAQIRI_LOG_ERROR("RX queue {}: CQE length {} is shorter than DMA prefix {}",
+                      q->queue_id, len, dma_prefix);
+      release_strides(*q, region, strd, false);
+      continue;
+    }
+    len -= dma_prefix;
     q->dbg_data++;
 
     const int n = q->cur_n;
